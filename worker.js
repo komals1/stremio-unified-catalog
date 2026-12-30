@@ -17,6 +17,15 @@ const CORS_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
 };
 
+function buildTraktHeaders(clientId) {
+  return {
+    "Content-Type": "application/json",
+    "Accept": "application/json",
+    "User-Agent": "StremioUnifiedCatalog/1.3 (Cloudflare Worker)",
+    "trakt-api-version": "2",
+    "trakt-api-key": (clientId || DEFAULT_TRAKT_CLIENT_ID).trim(),
+  };
+}
 function decodeConfig(str) {
   try {
     const padded = str.replace(/-/g, "+").replace(/_/g, "/");
