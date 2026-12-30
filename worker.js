@@ -1,6 +1,8 @@
 /**
- * Stremio Unified Catalog Merger + Hide Watched (Cloudflare Worker)
- * Zero dependencies. Deploy directly to Cloudflare Workers free tier.
+ * Stremio Unified Catalog Merger (Cloudflare Worker)
+ * - Round-robin interleaving (with optional per-addon weights)
+ * - Default deduplication (ID + normalized title/year fallback)
+ * - Config option to Hide Watched via Trakt (paginated watched fetches)
  */
 
 const CORS_HEADERS = {
@@ -20,9 +22,24 @@ function encodeConfig(obj) {
 function decodeConfig(str) {
   try {
     const padded = str.replace(/-/g, "+").replace(/_/g, "/");
-    return JSON.parse(decodeURIComponent(escape(atob(padded))));
+    const parsed = JSON.parse(decodeURIComponent(escape(atob(padded))));
+    return {
+      addons: Array.isArray(parsed.addons) ? parsed.addons : [],
+      weights: Array.isArray(parsed.weights) ? parsed.weights : [],
+      dedupe: parsed.dedupe !== false, // ON by default
+      hideWatched: Boolean(parsed.hideWatched),
+      traktUser: typeof parsed.traktUser === "string" ? parsed.traktUser : "",
+      traktClientId: typeof parsed.traktClientId === "string" ? parsed.traktClientId : "",
+    };
   } catch {
-    return { addons: [], traktUser: "", traktClientId: "", hideWatched: false };
+    return {
+      addons: [],
+      weights: [],
+      dedupe: true,
+      hideWatched: false,
+      traktUser: "",
+      traktClientId: "",
+    };
   }
 }
 
@@ -39,21 +56,76 @@ function getBaseUrl(manifestUrl) {
   return manifestUrl.replace(/\/manifest\.json$/i, "");
 }
 
-async function fetchJson(url, headers = {}) {
+function normalizeTitleKey(meta) {
+  const title = (meta?.name || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  const yearMatch = String(meta?.releaseInfo || "").match(/\b(19|20)\d{2}\b/);
+  const year = yearMatch ? yearMatch[0] : "";
+  return title ? `${title}::${year}` : "";
+}
+
+async function fetchJsonWithHeaders(url, headers = {}) {
   try {
     const res = await fetch(url, { headers, cf: { cacheTtl: 300 } });
-    if (!res.ok) return null;
-    return await res.json();
+    if (!res.ok) return { data: null, headers: res.headers };
+    const data = await res.json();
+    return { data, headers: res.headers };
   } catch {
-    return null;
+    return { data: null, headers: new Headers() };
   }
 }
 
-async function getWatchedIds(config) {
-  const watched = new Set();
-  if (!config.hideWatched || !config.traktUser || !config.traktClientId) {
-    return watched;
+async function fetchJson(url, headers = {}) {
+  const { data } = await fetchJsonWithHeaders(url, headers);
+  return data;
+}
+
+async function fetchAllTraktWatched(baseUrl, headers) {
+  const ids = new Set();
+  const titleKeys = new Set();
+  let page = 1;
+  const limit = 250;
+
+  while (page <= 20) {
+    const sep = baseUrl.includes("?") ? "&" : "?";
+    const { data, resHeaders } = await fetchAllTraktPage(
+      `${baseUrl}${sep}page=${page}&limit=${limit}`,
+      headers
+    );
+    if (!Array.isArray(data) || data.length === 0) break;
+
+    for (const entry of data) {
+      const media = entry?.movie || entry?.show;
+      const imdb = media?.ids?.imdb;
+      if (imdb) ids.add(imdb);
+      const key = normalizeTitleKey({
+        name: media?.title,
+        releaseInfo: media?.year ? String(media.year) : "",
+      });
+      if (key) titleKeys.add(key);
+    }
+
+    const pageCount = Number(resHeaders.get("x-pagination-page-count") || "1");
+    if (page >= pageCount) break;
+    page += 1;
   }
+
+  return { ids, titleKeys };
+}
+
+async function fetchAllTraktPage(url, headers) {
+  const { data, headers: resHeaders } = await fetchJsonWithHeaders(url, headers);
+  return { data, resHeaders };
+}
+
+async function getWatchedSets(config) {
+  const empty = { ids: new Set(), titleKeys: new Set() };
+  if (!config.hideWatched || !config.traktUser || !config.traktClientId) {
+    return empty;
+  }
+
   const headers = {
     "Content-Type": "application/json",
     "trakt-api-version": "2",
@@ -62,30 +134,75 @@ async function getWatchedIds(config) {
   const user = encodeURIComponent(config.traktUser.trim());
 
   const [movies, shows] = await Promise.all([
-    fetchJson(`https://api.trakt.tv/users/${user}/watched/movies`, headers),
-    fetchJson(`https://api.trakt.tv/users/${user}/watched/shows`, headers),
+    fetchAllTraktWatched(`https://api.trakt.tv/users/${user}/watched/movies`, headers),
+    fetchAllTraktWatched(`https://api.trakt.tv/users/${user}/watched/shows`, headers),
   ]);
 
-  if (Array.isArray(movies)) {
-    for (const item of movies) {
-      if (item?.movie?.ids?.imdb) watched.add(item.movie.ids.imdb);
+  const ids = new Set([...movies.ids, ...shows.ids]);
+  const titleKeys = new Set([...movies.titleKeys, ...shows.titleKeys]);
+  return { ids, titleKeys };
+}
+
+function mergeRoundRobin(catalogResponses, watchedSets, config) {
+  const queues = catalogResponses
+    .map((res, idx) => ({
+      items: Array.isArray(res?.metas) ? res.metas : [],
+      weight: Math.max(1, Number(config.weights?.[idx]) || 1),
+      cursor: 0,
+    }))
+    .filter((q) => q.items.length > 0);
+
+  const seenIds = new Set();
+  const seenKeys = new Set();
+  const metas = [];
+  let addedInPass = true;
+
+  while (addedInPass) {
+    addedInPass = false;
+
+    for (const q of queues) {
+      let slotsLeft = q.weight;
+
+      while (slotsLeft > 0 && q.cursor < q.items.length) {
+        const meta = q.items[q.cursor++];
+        if (!meta || !meta.id) continue;
+
+        const titleKey = normalizeTitleKey(meta);
+
+        if (config.dedupe) {
+          if (seenIds.has(meta.id) || (titleKey && seenKeys.has(titleKey))) {
+            continue;
+          }
+        }
+
+        if (config.hideWatched) {
+          if (
+            watchedSets.ids.has(meta.id) ||
+            (titleKey && watchedSets.titleKeys.has(titleKey))
+          ) {
+            continue;
+          }
+        }
+
+        seenIds.add(meta.id);
+        if (titleKey) seenKeys.add(titleKey);
+        metas.push(meta);
+        slotsLeft--;
+        addedInPass = true;
+      }
     }
   }
-  if (Array.isArray(shows)) {
-    for (const item of shows) {
-      if (item?.show?.ids?.imdb) watched.add(item.show.ids.imdb);
-    }
-  }
-  return watched;
+
+  return metas;
 }
 
 function buildManifest(hasConfig) {
   return {
     id: "org.custom.unifiedcatalog",
-    version: "1.0.0",
+    version: "1.1.0",
     name: "Unified Catalogs",
     description:
-      "Combines multiple Stremio catalog addons into unified Movies, TV Shows, and Anime catalogs with optional Trakt Hide Watched.",
+      "Merges multiple Stremio catalog addons with round-robin ordering, default deduplication, and optional Trakt Hide Watched.",
     resources: ["catalog"],
     types: ["movie", "series", "anime"],
     catalogs: [
@@ -108,13 +225,13 @@ function renderConfigurePage(origin) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Unified Catalogs — Configure</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; color: #f1f5f9; max-width: 680px; margin: 40px auto; padding: 0 20px; line-height: 1.5; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; color: #f1f5f9; max-width: 720px; margin: 40px auto; padding: 0 20px; line-height: 1.5; }
     h1 { margin-bottom: 6px; }
     p.sub { color: #94a3b8; margin-top: 0; }
-    label { display: block; font-weight: 600; margin-top: 18px; margin-bottom: 6px; }
+    label { display: block; font-weight: 600; margin-top: 16px; margin-bottom: 6px; }
     textarea, input[type="text"] { width: 100%; box-sizing: border-box; background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
     textarea { min-height: 120px; font-family: monospace; }
-    .row { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
+    .row { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
     button { margin-top: 22px; background: #6366f1; color: #fff; border: none; padding: 12px 18px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 15px; }
     button:hover { background: #4f46e5; }
     .box { display: none; margin-top: 22px; background: #1e293b; padding: 16px; border-radius: 8px; border: 1px solid #334155; word-break: break-all; }
@@ -123,20 +240,28 @@ function renderConfigurePage(origin) {
 </head>
 <body>
   <h1>Unified Catalogs</h1>
-  <p class="sub">Paste your Stremio catalog addon manifest URLs (one per line) to merge them into All Movies, All TV Shows, and All Anime.</p>
+  <p class="sub">Round-robin interleaving across your catalogs, duplicates removed by default, and optional Trakt Hide Watched.</p>
 
   <label for="addons">Addon Manifest URLs (one per line)</label>
   <textarea id="addons" placeholder="https://v3-cinemeta.strem.io/manifest.json&#10;https://anime-kitsu.strem.fun/manifest.json"></textarea>
+
+  <label for="weights">Optional Round-Robin Weights (comma-separated, e.g. 1,1,2)</label>
+  <input type="text" id="weights" placeholder="Leave blank for equal 1:1 mixing" />
+
+  <div class="row">
+    <input type="checkbox" id="dedupe" checked />
+    <label for="dedupe" style="margin:0;">Remove duplicate titles (enabled by default)</label>
+  </div>
 
   <div class="row">
     <input type="checkbox" id="hideWatched" />
     <label for="hideWatched" style="margin:0;">Hide watched Movies &amp; Shows (via Trakt)</label>
   </div>
 
-  <label for="traktUser">Trakt Username (optional, for Hide Watched)</label>
+  <label for="traktUser">Trakt Username (required if Hide Watched is enabled)</label>
   <input type="text" id="traktUser" placeholder="your_trakt_username" />
 
-  <label for="traktClientId">Trakt API Client ID (optional, from trakt.tv/oauth/applications)</label>
+  <label for="traktClientId">Trakt API Client ID (from trakt.tv/oauth/applications)</label>
   <input type="text" id="traktClientId" placeholder="Paste your Trakt Client ID" />
 
   <button onclick="generate()">Generate Install Link</button>
@@ -153,12 +278,16 @@ function renderConfigurePage(origin) {
         .split(/\\n+/)
         .map(s => s.trim())
         .filter(Boolean);
+      const weights = document.getElementById("weights").value
+        .split(",")
+        .map(s => Math.max(1, parseInt(s.trim(), 10) || 1));
+      const dedupe = document.getElementById("dedupe").checked;
       const hideWatched = document.getElementById("hideWatched").checked;
       const traktUser = document.getElementById("traktUser").value.trim();
       const traktClientId = document.getElementById("traktClientId").value.trim();
 
       const cfg = btoa(unescape(encodeURIComponent(JSON.stringify({
-        addons, hideWatched, traktUser, traktClientId
+        addons, weights, dedupe, hideWatched, traktUser, traktClientId
       })))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 
       const manifestUrl = "${origin}/" + cfg + "/manifest.json";
@@ -180,21 +309,18 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    // Landing & configuration page
     if (path === "/" || path === "/configure" || /^\/[^/]+\/configure$/.test(path)) {
       return new Response(renderConfigurePage(url.origin), {
         headers: { "Content-Type": "text/html; charset=utf-8" },
       });
     }
 
-    // Default unconfigured manifest
     if (path === "/manifest.json") {
       return new Response(JSON.stringify(buildManifest(false)), {
         headers: CORS_HEADERS,
       });
     }
 
-    // Configured manifest: /{config}/manifest.json
     const manifestMatch = path.match(/^\/([^/]+)\/manifest\.json$/);
     if (manifestMatch) {
       return new Response(JSON.stringify(buildManifest(true)), {
@@ -202,15 +328,16 @@ export default {
       });
     }
 
-    // Configured catalog: /{config}/catalog/{type}/{id}.json
-    const catalogMatch = path.match(/^\/([^/]+)\/catalog\/([^/]+)\/([^/.]+)(?:\/[^.]+)?\.json$/);
+    const catalogMatch = path.match(
+      /^\/([^/]+)\/catalog\/([^/]+)\/([^/.]+)(?:\/[^.]+)?\.json$/
+    );
     if (catalogMatch) {
       const config = decodeConfig(catalogMatch[1]);
       const requestedType = catalogMatch[2];
       const normalizedAddons = (config.addons || []).map(normalizeManifestUrl);
 
-      const [watchedIds, ...manifests] = await Promise.all([
-        getWatchedIds(config),
+      const [watchedSets, ...manifests] = await Promise.all([
+        getWatchedSets(config),
         ...normalizedAddons.map((m) => fetchJson(m)),
       ]);
 
@@ -236,19 +363,7 @@ export default {
       });
 
       const results = await Promise.all(catalogUrls.map((u) => fetchJson(u)));
-      const seen = new Set();
-      const metas = [];
-
-      for (const res of results) {
-        if (!res || !Array.isArray(res.metas)) continue;
-        for (const meta of res.metas) {
-          if (!meta || !meta.id) continue;
-          if (seen.has(meta.id)) continue;
-          if (watchedIds.has(meta.id)) continue;
-          seen.add(meta.id);
-          metas.push(meta);
-        }
-      }
+      const metas = mergeRoundRobin(results, watchedSets, config);
 
       return new Response(JSON.stringify({ metas }), { headers: CORS_HEADERS });
     }
