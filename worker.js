@@ -271,6 +271,8 @@ function buildManifest(hasConfig) {
 }
 
 function renderConfigurePage(origin) {
+  const defaultClientId = "CpH0zPjhGbxDHTjB7juKf7s0gk1C_tS6e9lKPMi6KEE";
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -283,13 +285,23 @@ function renderConfigurePage(origin) {
     textarea, input[type="text"] { width: 100%; box-sizing: border-box; background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
     textarea { min-height: 120px; font-family: monospace; }
     .row { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
-    button { margin-top: 22px; background: #6366f1; color: #fff; border: none; padding: 12px 18px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 15px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+    button { background: #6366f1; color: #fff; border: none; padding: 12px 18px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 15px; }
+    button.secondary { background: #334155; }
     .box { display: none; margin-top: 22px; background: #1e293b; padding: 16px; border-radius: 8px; border: 1px solid #334155; word-break: break-all; }
     a.install { display: inline-block; margin-top: 10px; background: #10b981; color: #052e16; font-weight: 700; padding: 10px 16px; border-radius: 8px; text-decoration: none; }
+    .status { margin-top: 10px; color: #38bdf8; font-size: 14px; }
   </style>
 </head>
 <body>
   <h1>Unified Catalogs</h1>
+
+  <label for="existingUrl">Load from Existing Manifest URL (optional)</label>
+  <div style="display:flex; gap:8px;">
+    <input type="text" id="existingUrl" placeholder="${origin}/<config>/manifest.json" />
+    <button type="button" class="secondary" style="margin:0; white-space:nowrap;" onclick="loadFromInput()">Load</button>
+  </div>
+
   <label for="addons">Addon Manifest URLs (one per line)</label>
   <textarea id="addons" placeholder="https://v3-cinemeta.strem.io/manifest.json&#10;https://anime-kitsu.strem.fun/manifest.json"></textarea>
 
@@ -315,15 +327,63 @@ function renderConfigurePage(origin) {
   <input type="text" id="traktUser" />
 
   <label for="traktClientId">Trakt API Client ID</label>
-  <input type="text" id="traktClientId" />
+  <input type="text" id="traktClientId" value="${defaultClientId}" />
 
-  <button onclick="generate()">Generate Install Link</button>
+  <div class="actions">
+    <button type="button" onclick="generate()">Generate &amp; Save Install Link</button>
+    <button type="button" class="secondary" onclick="clearSaved()">Clear Saved Draft</button>
+  </div>
+  <div class="status" id="status"></div>
+
   <div class="box" id="result">
     <div id="manifestUrl" style="font-family:monospace; color:#38bdf8;"></div>
     <a id="installBtn" class="install" href="#">Install in Stremio</a>
   </div>
 
   <script>
+    const STORAGE_KEY = "stremio_unified_catalog_cfg_v1";
+    const FALLBACK_CLIENT_ID = "${defaultClientId}";
+
+    function decodeCfg(b64url) {
+      const padded = b64url.replace(/-/g, "+").replace(/_/g, "/");
+      return JSON.parse(decodeURIComponent(escape(atob(padded))));
+    }
+
+    function encodeCfg(obj) {
+      return btoa(unescape(encodeURIComponent(JSON.stringify(obj))))
+        .replace(/\\+/g, "-")
+        .replace(/\\//g, "_")
+        .replace(/=+$/, "");
+    }
+
+    function applyConfig(cfg, statusMsg) {
+      if (!cfg || typeof cfg !== "object") return;
+      document.getElementById("addons").value = Array.isArray(cfg.addons) ? cfg.addons.join("\\n") : "";
+      document.getElementById("weights").value = Array.isArray(cfg.weights) ? cfg.weights.join(",") : "";
+      document.getElementById("dedupe").checked = cfg.dedupe !== false;
+      document.getElementById("hideWatched").checked = Boolean(cfg.hideWatched);
+      document.getElementById("hideOnlyCaughtUpSeries").checked = cfg.hideOnlyCaughtUpSeries !== false;
+      document.getElementById("traktUser").value = cfg.traktUser || "";
+      document.getElementById("traktClientId").value = cfg.traktClientId || FALLBACK_CLIENT_ID;
+      if (statusMsg) document.getElementById("status").textContent = statusMsg;
+    }
+
+    function loadFromInput() {
+      const raw = document.getElementById("existingUrl").value.trim();
+      const match = raw.match(/\\/([^/]+)\\/(?:manifest\\.json|configure)/);
+      if (!match) {
+        document.getElementById("status").textContent = "Could not find a config segment in that URL.";
+        return;
+      }
+      try {
+        const cfg = decodeCfg(match[1]);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+        applyConfig(cfg, "Loaded settings from manifest URL.");
+      } catch {
+        document.getElementById("status").textContent = "Invalid config segment in URL.";
+      }
+    }
+
     function generate() {
       const addons = document.getElementById("addons").value.split(/\\n+/).map(s => s.trim()).filter(Boolean);
       const weights = document.getElementById("weights").value.split(",").map(s => Math.max(1, parseInt(s.trim(), 10) || 1));
@@ -331,22 +391,45 @@ function renderConfigurePage(origin) {
       const hideWatched = document.getElementById("hideWatched").checked;
       const hideOnlyCaughtUpSeries = document.getElementById("hideOnlyCaughtUpSeries").checked;
       const traktUser = document.getElementById("traktUser").value.trim();
-      const traktClientId = document.getElementById("traktClientId").value.trim();
+      const traktClientId = document.getElementById("traktClientId").value.trim() || FALLBACK_CLIENT_ID;
 
-      const cfg = btoa(unescape(encodeURIComponent(JSON.stringify({
-        addons, weights, dedupe, hideWatched, hideOnlyCaughtUpSeries, traktUser, traktClientId
-      })))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+      const cfg = { addons, weights, dedupe, hideWatched, hideOnlyCaughtUpSeries, traktUser, traktClientId };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
 
-      const manifestUrl = "${origin}/" + cfg + "/manifest.json";
+      const encoded = encodeCfg(cfg);
+      const manifestUrl = "${origin}/" + encoded + "/manifest.json";
       document.getElementById("manifestUrl").textContent = manifestUrl;
       document.getElementById("installBtn").href = manifestUrl.replace(/^https?:\\/\\//, "stremio://");
       document.getElementById("result").style.display = "block";
+      document.getElementById("status").textContent = "Saved locally and generated install link.";
     }
+
+    function clearSaved() {
+      localStorage.removeItem(STORAGE_KEY);
+      applyConfig({ addons: [], weights: [], dedupe: true, hideWatched: false, hideOnlyCaughtUpSeries: true, traktUser: "", traktClientId: FALLBACK_CLIENT_ID }, "Cleared saved browser draft.");
+    }
+
+    (function init() {
+      const pathMatch = window.location.pathname.match(/^\\/([^/]+)\\/configure$/);
+      if (pathMatch && pathMatch[1] !== "configure") {
+        try {
+          const cfg = decodeCfg(pathMatch[1]);
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+          applyConfig(cfg, "Loaded settings from URL.");
+          return;
+        } catch {}
+      }
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        try {
+          applyConfig(JSON.parse(saved), "Restored last saved browser draft.");
+        } catch {}
+      }
+    })();
   </script>
 </body>
 </html>`;
 }
-
 export default {
   async fetch(request) {
     if (request.method === "OPTIONS") {
