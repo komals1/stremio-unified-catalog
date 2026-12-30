@@ -1,9 +1,14 @@
 /**
  * Stremio Unified Catalog Merger (Cloudflare Worker)
- * - Round-robin interleaving + default deduplication (ID + normalized title/year)
+ * - Round-robin interleaving (with optional per-addon weights)
+ * - Default deduplication (ID + normalized title/year fallback)
  * - Manifest sort extra options: Normal, Year, Rating
  * - Trakt Hide Watched: movies hidden if watched; series/anime only hidden when caught up
+ * - Persistent /configure UI (URL + localStorage + Client ID default)
+ * - /{config}/debug-trakt route for troubleshooting
  */
+
+const DEFAULT_TRAKT_CLIENT_ID = "CpH0zPjhGbxDHTjB7juKf7s0gk1C_tS6e9lKPMi6KEE";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -23,7 +28,10 @@ function decodeConfig(str) {
       hideWatched: Boolean(parsed.hideWatched),
       hideOnlyCaughtUpSeries: parsed.hideOnlyCaughtUpSeries !== false,
       traktUser: typeof parsed.traktUser === "string" ? parsed.traktUser : "",
-      traktClientId: typeof parsed.traktClientId === "string" ? parsed.traktClientId : "",
+      traktClientId:
+        typeof parsed.traktClientId === "string" && parsed.traktClientId.trim()
+          ? parsed.traktClientId.trim()
+          : DEFAULT_TRAKT_CLIENT_ID,
     };
   } catch {
     return {
@@ -33,7 +41,7 @@ function decodeConfig(str) {
       hideWatched: false,
       hideOnlyCaughtUpSeries: true,
       traktUser: "",
-      traktClientId: "",
+      traktClientId: DEFAULT_TRAKT_CLIENT_ID,
     };
   }
 }
@@ -51,29 +59,34 @@ function getBaseUrl(manifestUrl) {
   return manifestUrl.replace(/\/manifest\.json$/i, "");
 }
 
+function normalizeId(rawId) {
+  if (!rawId) return "";
+  return String(rawId).trim().toLowerCase().replace(/^imdb:/, "");
+}
+
 function normalizeTitleKey(meta) {
   const title = (meta?.name || "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
-  const yearMatch = String(meta?.releaseInfo || "").match(/\b(19|20)\d{2}\b/);
+  const yearMatch = String(meta?.releaseInfo || meta?.year || "").match(/\b(19|20)\d{2}\b/);
   const year = yearMatch ? yearMatch[0] : "";
   return title ? `${title}::${year}` : "";
 }
 
-async function fetchJsonWithHeaders(url, headers = {}) {
+async function fetchJsonWithHeaders(url, headers = {}, cacheTtl = 120) {
   try {
-    const res = await fetch(url, { headers, cf: { cacheTtl: 300 } });
-    if (!res.ok) return { data: null, headers: res.headers };
+    const res = await fetch(url, { headers, cf: { cacheTtl } });
+    if (!res.ok) return { data: null, headers: res.headers, status: res.status };
     const data = await res.json();
-    return { data, headers: res.headers };
+    return { data, headers: res.headers, status: res.status };
   } catch {
-    return { data: null, headers: new Headers() };
+    return { data: null, headers: new Headers(), status: 0 };
   }
 }
 
-async function fetchJson(url, headers = {}) {
-  const { data } = await fetchJsonWithHeaders(url, headers);
+async function fetchJson(url, headers = {}, cacheTtl = 120) {
+  const { data } = await fetchJsonWithHeaders(url, headers, cacheTtl);
   return data;
 }
 
@@ -86,7 +99,8 @@ async function fetchPaginatedTrakt(baseUrl, headers) {
     const sep = baseUrl.includes("?") ? "&" : "?";
     const { data, headers: resHeaders } = await fetchJsonWithHeaders(
       `${baseUrl}${sep}page=${page}&limit=${limit}`,
-      headers
+      headers,
+      60
     );
     if (!Array.isArray(data) || data.length === 0) break;
     items.push(...data);
@@ -129,8 +143,12 @@ async function getWatchedSets(config) {
   const movieKeys = new Set();
   for (const entry of movies) {
     const m = entry?.movie;
-    if (m?.ids?.imdb) movieIds.add(m.ids.imdb);
-    const key = normalizeTitleKey({ name: m?.title, releaseInfo: m?.year ? String(m.year) : "" });
+    const imdb = normalizeId(m?.ids?.imdb);
+    if (imdb) movieIds.add(imdb);
+    const key = normalizeTitleKey({
+      name: m?.title,
+      releaseInfo: m?.year ? String(m.year) : "",
+    });
     if (key) movieKeys.add(key);
   }
 
@@ -143,31 +161,48 @@ async function getWatchedSets(config) {
     const completed = Number(progress?.completed ?? entry?.completed ?? 0);
     const hasNextEpisode = Boolean(progress?.next_episode);
 
-    // Hide series/anime only when caught up (unless user disables caught-up mode)
-    const isCaughtUp = !config.hideOnlyCaughtUpSeries || (aired > 0 && completed >= aired && !hasNextEpisode);
+    const isCaughtUp =
+      !config.hideOnlyCaughtUpSeries ||
+      (aired > 0 && completed >= aired && !hasNextEpisode);
     if (!isCaughtUp) continue;
 
-    if (s?.ids?.imdb) caughtUpShowIds.add(s.ids.imdb);
-    const key = normalizeTitleKey({ name: s?.title, releaseInfo: s?.year ? String(s.year) : "" });
+    const imdb = normalizeId(s?.ids?.imdb);
+    if (imdb) caughtUpShowIds.add(imdb);
+    const key = normalizeTitleKey({
+      name: s?.title,
+      releaseInfo: s?.year ? String(s.year) : "",
+    });
     if (key) caughtUpShowKeys.add(key);
   }
 
   return { movieIds, movieKeys, caughtUpShowIds, caughtUpShowKeys };
 }
 
+function getCandidateIds(meta) {
+  const ids = new Set();
+  const primary = normalizeId(meta?.id);
+  if (primary) ids.add(primary);
+  const imdbId = normalizeId(meta?.imdb_id);
+  if (imdbId) ids.add(imdbId);
+  return ids;
+}
+
 function isHiddenByWatched(meta, requestedType, watchedSets, config) {
   if (!config.hideWatched) return false;
   const key = normalizeTitleKey(meta);
+  const candidateIds = getCandidateIds(meta);
 
   if (requestedType === "movie") {
-    return watchedSets.movieIds.has(meta.id) || (key && watchedSets.movieKeys.has(key));
+    for (const id of candidateIds) {
+      if (watchedSets.movieIds.has(id)) return true;
+    }
+    return Boolean(key && watchedSets.movieKeys.has(key));
   }
 
-  // series or anime: only hide if caught up on Trakt
-  return (
-    watchedSets.caughtUpShowIds.has(meta.id) ||
-    (key && watchedSets.caughtUpShowKeys.has(key))
-  );
+  for (const id of candidateIds) {
+    if (watchedSets.caughtUpShowIds.has(id)) return true;
+  }
+  return Boolean(key && watchedSets.caughtUpShowKeys.has(key));
 }
 
 function parseYear(meta) {
@@ -216,18 +251,26 @@ function mergeRoundRobin(catalogResponses, watchedSets, requestedType, config) {
         if (!meta || !meta.id) continue;
 
         const titleKey = normalizeTitleKey(meta);
+        const candidateIds = getCandidateIds(meta);
 
         if (config.dedupe) {
-          if (seenIds.has(meta.id) || (titleKey && seenKeys.has(titleKey))) {
-            continue;
+          let dup = titleKey && seenKeys.has(titleKey);
+          if (!dup) {
+            for (const id of candidateIds) {
+              if (seenIds.has(id)) {
+                dup = true;
+                break;
+              }
+            }
           }
+          if (dup) continue;
         }
 
         if (isHiddenByWatched(meta, requestedType, watchedSets, config)) {
           continue;
         }
 
-        seenIds.add(meta.id);
+        for (const id of candidateIds) seenIds.add(id);
         if (titleKey) seenKeys.add(titleKey);
         metas.push(meta);
         slotsLeft--;
@@ -252,7 +295,7 @@ function buildCatalogExtra() {
 function buildManifest(hasConfig) {
   return {
     id: "org.custom.unifiedcatalog",
-    version: "1.2.0",
+    version: "1.3.0",
     name: "Unified Catalogs",
     description:
       "Round-robin merged Movies, TV Shows, and Anime catalogs with Sort options (Normal, Year, Rating), default deduplication, and Trakt caught-up filtering.",
@@ -271,7 +314,7 @@ function buildManifest(hasConfig) {
 }
 
 function renderConfigurePage(origin) {
-  const defaultClientId = "CpH0zPjhGbxDHTjB7juKf7s0gk1C_tS6e9lKPMi6KEE";
+  const defaultClientId = DEFAULT_TRAKT_CLIENT_ID;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -430,6 +473,7 @@ function renderConfigurePage(origin) {
 </body>
 </html>`;
 }
+
 export default {
   async fetch(request) {
     if (request.method === "OPTIONS") {
@@ -453,6 +497,36 @@ export default {
       return new Response(JSON.stringify(buildManifest(true)), { headers: CORS_HEADERS });
     }
 
+    const debugMatch = path.match(/^\/([^/]+)\/debug-trakt$/);
+    if (debugMatch) {
+      const config = decodeConfig(debugMatch[1]);
+      const headers = {
+        "Content-Type": "application/json",
+        "trakt-api-version": "2",
+        "trakt-api-key": config.traktClientId,
+      };
+      const user = encodeURIComponent(config.traktUser.trim());
+      const res = await fetch(
+        `https://api.trakt.tv/users/${user}/watched/movies?page=1&limit=10`,
+        { headers, cf: { cacheTtl: 0 } }
+      );
+      const text = await res.text();
+      return new Response(
+        JSON.stringify(
+          {
+            status: res.status,
+            hideWatched: config.hideWatched,
+            traktUser: config.traktUser,
+            hasClientId: Boolean(config.traktClientId),
+            sample: text.slice(0, 600),
+          },
+          null,
+          2
+        ),
+        { headers: CORS_HEADERS }
+      );
+    }
+
     const catalogMatch = path.match(
       /^\/([^/]+)\/catalog\/([^/]+)\/([^/.]+)(?:\/([^.]+))?\.json$/
     );
@@ -467,7 +541,7 @@ export default {
 
       const [watchedSets, ...manifests] = await Promise.all([
         getWatchedSets(config),
-        ...normalizedAddons.map((m) => fetchJson(m)),
+        ...normalizedAddons.map((m) => fetchJson(m, {}, 300)),
       ]);
 
       const catalogUrls = [];
@@ -491,7 +565,7 @@ export default {
         }
       });
 
-      const results = await Promise.all(catalogUrls.map((u) => fetchJson(u)));
+      const results = await Promise.all(catalogUrls.map((u) => fetchJson(u, {}, 120)));
       const merged = mergeRoundRobin(results, watchedSets, requestedType, config);
       const metas = sortMetas(merged, sortMode);
 
